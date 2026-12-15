@@ -7,6 +7,7 @@ import time
 import unicodedata
 from html import unescape
 from typing import Any, Dict, List, Optional, Tuple
+from services.portal_controls import Controls, checked_html, resolve, rows_or_empty
 from config.settings import Settings
 from core.http_session import ResilientSession
 from domain.models import (
@@ -85,15 +86,18 @@ class SomaApiService:
         if not self._centro_custo_map:
             raise RuntimeError("O SOMA devolveu um catálogo vazio de centros de custo")
 
-        # 3. Caixas
-        cx_resp = self.http.post(f"{self.base_url}sys/post/buscarCaixas.php", data={"id": self.settings.institution_id})
-        for opt_id, opt_name in re.findall(r"""<option[^>]*value=['"](\d+)['"][^>]*>(.*?)</option>""", cx_resp.text):
-            self._caixas_map[self._norm(opt_name)] = opt_id
+        # Publicar os dois catálogos apenas depois de validar ambas as respostas.
+        def options(endpoint):
+            response = self.http.post(
+                f"{self.base_url}sys/post/{endpoint}.php",
+                data={"id": self.settings.institution_id},
+            )
+            return Controls(checked_html(response)).catalog(None)
 
-        # 4. Formas de pagamento (mesmo pedido AJAX do formulário Entradas/Saídas)
-        fp_resp = self.http.post(f"{self.base_url}sys/post/buscarFormaPagamento.php", data={"id": self.settings.institution_id})
-        for opt_id, opt_name in re.findall(r"""<option[^>]*value=['"](\d+)['"][^>]*>(.*?)</option>""", fp_resp.text, re.DOTALL | re.IGNORECASE):
-            self._formas_pagamento_map[self._norm(unescape(re.sub(r"<[^>]+>", " ", opt_name)))] = opt_id
+        caixas = options("buscarCaixas")
+        formas = options("buscarFormaPagamento")
+        self._caixas_map = caixas
+        self._formas_pagamento_map = formas
 
         self._loaded_catalogs = True
         logger.info(f"Catálogos carregados: {len(self._plano_contas_map)} Planos, {len(self._centro_custo_map)} Centros de Custo, {len(self._caixas_map)} Caixas.")
@@ -189,13 +193,7 @@ class SomaApiService:
 
     def resolve_forma_pagamento_id(self, forma_name: str) -> str:
         self.load_catalogs()
-        target = self._norm(forma_name)
-        if target in self._formas_pagamento_map:
-            return self._formas_pagamento_map[target]
-        for k, v in self._formas_pagamento_map.items():
-            if target and (target in k or k in target):
-                return v
-        raise ValueError(f"Forma de pagamento não encontrada no SOMA: '{forma_name}'")
+        return resolve(self._formas_pagamento_map, forma_name, payment=True)
 
     def _renamed_cost_centers(self) -> Dict[str, str]:
         from domain.cost_center_plan import label_migration
@@ -204,14 +202,7 @@ class SomaApiService:
 
     def resolve_caixa_id(self, caixa_name: str) -> str:
         self.load_catalogs()
-        # "CAIXA ECONÔMICA MONTEPIO GERAL [CONTA CORRENTE]" -> nome do catálogo
-        target = self._norm(re.sub(r"\[.*?\]", "", caixa_name or ""))
-        if target in self._caixas_map:
-            return self._caixas_map[target]
-        for k, v in self._caixas_map.items():
-            if target in k or k in target:
-                return v
-        raise ValueError(f"Caixa não encontrado no SOMA: '{caixa_name}'")
+        return resolve(self._caixas_map, caixa_name)
 
     def buscar_resumo_caixas(self) -> Dict[str, str]:
         """Lê os saldos atuais de Caixas/Bancos via o mesmo endpoint que o dashboard
@@ -286,9 +277,20 @@ class SomaApiService:
             "i": d_norm,
             "f": d_norm,
         })
-        if not 200 <= resp.status_code < 300:
-            raise RuntimeError(f"Falha ao pesquisar transferências no SOMA: HTTP {resp.status_code}")
-        return [t for t in parse_transfer_table(resp.text) if normalize_date_str(t.data) == d_norm]
+        body = checked_html(resp)
+        if re.fullmatch(r"<table>\s*</table>", body.strip(), re.I):
+            return []
+        rows = rows_or_empty(body)
+        transfers = parse_transfer_table(body)
+        data_rows = [r for r in rows if re.search(r"<td\b", r, re.I)]
+        if len(data_rows) != len(transfers) or (rows and not transfers):
+            raise ValueError("Pesquisa de transferências com estrutura inesperada")
+        for item in transfers:
+            if (normalize_date_str(item.data) != d_norm or not item.caixa_origem
+                    or not item.caixa_destino or not re.fullmatch(
+                        r"\d+,\d{2}", clean_amount_for_comparison(item.valor_saida))):
+                raise ValueError("Transferência inválida na pesquisa preventiva")
+        return transfers
 
     def find_transfers(self, row: ContaOrdemRow) -> Tuple[List[SomaTransfer], List[SomaTransfer]]:
         """Devolve (mesma data+valor, mesma data+valor+caixas) para a linha.
@@ -323,7 +325,7 @@ class SomaApiService:
         t0 = time.perf_counter()
         plano_id = self.resolve_plano_id(row.plano_conta)
         cc_id = self.resolve_centro_custo_id(row.centro_custo)
-        caixa_id = self.resolve_caixa_id(row.caixa or "CAIXA DIÁRIO")
+        caixa_id = self.resolve_caixa_id(row.caixa)
         
         payload = {
             "id_fluxo": "",
@@ -440,8 +442,10 @@ class SomaApiService:
         data e descrição.
         """
         t0 = time.perf_counter()
-        cx_origem = self.resolve_caixa_id(row.caixa_saida or "CAIXA DIÁRIO")
-        cx_destino = self.resolve_caixa_id(row.caixa or "CAIXA ECONÓMICA MONTEPIO GERAL [CONTA CORRENTE]")
+        cx_origem = self.resolve_caixa_id(row.caixa_saida)
+        cx_destino = self.resolve_caixa_id(row.caixa)
+        if cx_origem == cx_destino:
+            raise ValueError("Caixas de origem e destino iguais")
         cc_id = self.resolve_centro_custo_id((row.centro_custo or "PADRÃO").strip() or "PADRÃO")
 
         payload = {
@@ -462,6 +466,9 @@ class SomaApiService:
         # Snapshot antes do POST: o ID novo é identificado por diferença, nunca
         # por "primeira transferência" da tabela.
         before_ids = {t.transfer_id for t in self.find_transfers(row)[0]}
+        if before_ids:
+            return OperationOutcome(False, "", "Transferência", row.row_number, 0,
+                                    error_message="Transferência encontrada antes do envio; reconciliar")
 
         resp, data = self._submit_app(self.TRANSFERENCIAS_ENDPOINT, payload)
         status = self._json_status(data)

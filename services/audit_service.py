@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html import unescape
+from services.portal_controls import Controls, checked_html, payment_page, resolve, rows_or_empty
 import logging
 import re
 import time
@@ -38,26 +40,33 @@ class AuditService:
 
     def _parse_search_table(self, html: str) -> List[SomaSearchResult]:
         results: List[SomaSearchResult] = []
-        for rw in re.findall(r'<tr\b[^>]*>(.*?)</tr>', html, re.DOTALL):
+        rows = rows_or_empty(html)
+        empty = not rows
+        for rw in rows:
             cells = [
-                re.sub(r'<[^>]+>', ' ', c).strip()
-                for c in re.findall(r'<t[dh]\b[^>]*>(.*?)</t[dh]>', rw, re.DOTALL)
+                " ".join(unescape(re.sub(r"<[^>]+>", " ", c)).split())
+                for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", rw, re.I | re.S)
             ]
-            if len(cells) >= 9:
-                codigo = cells[2]
-                if codigo.lower() == "codigo":
-                    continue
-                results.append(
-                    SomaSearchResult(
-                        codigo=codigo,
-                        tipo=cells[3],
-                        descricao=cells[4],
-                        valor=cells[5],
-                        data=cells[6],
-                        status=cells[7],
-                        baixa=cells[8],
-                    )
-                )
+            labels = [norm_basic(c) for c in cells]
+            if labels[2:9] == ["codigo", "tipo", "descricao", "valor",
+                               "vencimento / entrada", "status", "baixa"]:
+                continue
+            if labels == ["nenhum registro encontrado."]:
+                empty = True
+                continue
+            if (len(cells) < 9 or not cells[2].isdecimal()
+                    or norm_basic(cells[3]) not in ("entrada", "saida")
+                    or not cells[4] or not re.fullmatch(r"-?\d+,\d{2}", clean_amount_for_comparison(cells[5]))
+                    or not re.fullmatch(r"\d{2}/\d{2}/\d{4}", normalize_date_str(cells[6]))
+                    or norm_basic(cells[7]) not in ("pago", "em aberto", "incompleto")
+                    or norm_basic(cells[8]) not in ("sim", "nao")):
+                raise ValueError("Estrutura de Entradas/Saídas inválida; lançamento bloqueado")
+            results.append(SomaSearchResult(
+                codigo=cells[2], tipo=cells[3], descricao=cells[4], valor=cells[5],
+                data=cells[6], status=cells[7], baixa=cells[8],
+            ))
+        if bool(results) == empty:
+            raise ValueError("Pesquisa sem resultado inequívoco")
         return results
 
     def search_by_codigo(self, doc_soma: str) -> Optional[SomaSearchResult]:
@@ -77,16 +86,16 @@ class AuditService:
             "c": "",
         }
         resp = self.http.post_ajax(f"{self.base_url}sys/post/buscarEntradasSaidas.php", data=payload)
-        items = self._parse_search_table(resp.text)
-        for item in items:
-            if normalize_document_value(item.codigo) == doc_clean:
-                return item
-        return items[0] if items else None
+        items = self._parse_search_table(checked_html(resp))
+        matches = [it for it in items if normalize_document_value(it.codigo) == doc_clean]
+        if items and len(matches) != 1:
+            raise ValueError("Pesquisa por código sem DOC inequívoco")
+        return matches[0] if matches else None
 
     def search_by_descricao(self, descricao: str, data_mov: str = "") -> List[SomaSearchResult]:
         desc_clean = str(descricao or "").strip()
         if not desc_clean:
-            return []
+            raise ValueError("Descrição vazia na pesquisa preventiva")
 
         payload = {
             "pesquisa": desc_clean,
@@ -106,11 +115,11 @@ class AuditService:
             payload["v"] = "1"
 
         resp = self.http.post_ajax(f"{self.base_url}sys/post/buscarEntradasSaidas.php", data=payload)
-        items = self._parse_search_table(resp.text)
+        items = self._parse_search_table(checked_html(resp))
         if not items and data_mov:
             payload["t_d"] = "0"
             resp0 = self.http.post_ajax(f"{self.base_url}sys/post/buscarEntradasSaidas.php", data=payload)
-            items = self._parse_search_table(resp0.text)
+            items = self._parse_search_table(checked_html(resp0))
         return items
 
     def search_by_periodo(self, data_mov: str) -> List[SomaSearchResult]:
@@ -132,10 +141,10 @@ class AuditService:
             "f": d_norm,
         }
         resp = self.http.post_ajax(f"{self.base_url}sys/post/buscarEntradasSaidas.php", data=payload)
-        items = self._parse_search_table(resp.text)
+        items = self._parse_search_table(checked_html(resp))
         payload["t_d"] = "0"
         resp0 = self.http.post_ajax(f"{self.base_url}sys/post/buscarEntradasSaidas.php", data=payload)
-        items0 = self._parse_search_table(resp0.text)
+        items0 = self._parse_search_table(checked_html(resp0))
         seen = set()
         unified = []
         for it in items + items0:
@@ -168,17 +177,11 @@ class AuditService:
 
     @staticmethod
     def _payment_ids(html: str) -> List[str]:
-        ids = re.findall(r'<input\s+id="(\d+)"[^>]*class="[^"]*pagamentos_check', html, re.IGNORECASE)
-        if not ids:
-            ids = re.findall(r'<button\s+id="(\d+)"[^>]*class="[^"]*exc_baixa', html, re.IGNORECASE)
-        return list(dict.fromkeys(ids))
+        return sorted(Controls(html).payments)
 
     @staticmethod
     def _pending_baixa_ids(html: str) -> List[str]:
-        ids = re.findall(r'class="[^"]*inst_baixa[^"]*"[^>]*id="(\d+)"', html, re.IGNORECASE)
-        if not ids:
-            ids = re.findall(r'id="(\d+)"[^>]*class="[^"]*inst_baixa', html, re.IGNORECASE)
-        return list(dict.fromkeys(ids))
+        return sorted(Controls(html).pending)
 
     def inspect_payment_controls(self, doc_id: str) -> Tuple[List[str], List[str]]:
         """Consulta pagamentos e baixas pendentes sem executar mutações."""
@@ -188,7 +191,8 @@ class AuditService:
         url = f"{self.base_url}?mod=ivv&exec=entradas_saidas_dados&ID={doc_clean}"
         response = self.http.get(url)
         response.raise_for_status()
-        return self._payment_ids(response.text), self._pending_baixa_ids(response.text)
+        page = payment_page(response, normalize_document_value(doc_id))
+        return sorted(page.payments), sorted(page.pending)
 
     def update_soma_date(self, doc_id: str, data_mov: str) -> bool:
         """Atualiza somente as datas do documento e confirma o resultado por nova consulta."""
@@ -287,41 +291,22 @@ class AuditService:
         try:
             url_get = f"{self.base_url}?mod=ivv&exec=entradas_saidas_dados&ID={doc_clean}"
             r_get = self.http.get(url_get)
-            if r_get.status_code != 200:
-                logger.error(f"Erro ao acessar documento {doc_clean}: HTTP {r_get.status_code}")
+            page = payment_page(r_get, doc_clean)
+            if page.payments or page.pending or page.settled or not page.zero_paid:
                 return False
-
-            fluxo_valor_m = re.search(r'name=["\']fluxo_valor["\']\s+value=["\'](.*?)["\']', r_get.text)
-            fluxo_valor = fluxo_valor_m.group(1) if fluxo_valor_m else clean_amount_for_comparison(valor)
-
-            caixas = re.findall(r'<select\b[^>]*name=["\']id_caixa["\'][^>]*>(.*?)</select>', r_get.text, re.DOTALL)
-            caixa_opts = re.findall(r'<option\b[^>]*value=["\'](\d+)["\'][^>]*>(.*?)</option>', caixas[0]) if caixas else []
-
-            id_caixa = ""
-            target_cx = norm_basic(caixa_str)
-            if target_cx:
-                for opt_id, opt_text in caixa_opts:
-                    if target_cx in norm_basic(opt_text) or norm_basic(opt_text) in target_cx:
-                        id_caixa = opt_id
-                        break
-            if not id_caixa and caixa_opts:
-                id_caixa = caixa_opts[0][0]
-            if not id_caixa:
-                id_caixa = "1226"
-
-            target_forma = norm_basic(forma_str)
-            if "transf" in target_forma:
-                forma_val = "3"
-            elif "dep" in target_forma:
-                forma_val = "1"
-            elif "pix" in target_forma:
-                forma_val = "4"
-            elif "cheq" in target_forma:
-                forma_val = "2"
-            elif "cart" in target_forma or "maquin" in target_forma:
-                forma_val = "5"
-            else:
-                forma_val = "0"
+            current = self.search_by_codigo(doc_clean)
+            if (not current or norm_basic(current.status) != "em aberto"
+                    or norm_basic(current.baixa) != "nao"
+                    or clean_amount_for_comparison(current.valor) != clean_amount_for_comparison(valor)):
+                return False
+            values = page.fields.get("fluxo_valor", set())
+            if len(values) != 1:
+                return False
+            fluxo_valor = next(iter(values))
+            if not fluxo_valor or clean_amount_for_comparison(fluxo_valor) != clean_amount_for_comparison(valor):
+                return False
+            id_caixa = resolve(page.catalog("id_caixa"), caixa_str)
+            forma_val = resolve(page.catalog("forma_pagamento"), forma_str, payment=True)
 
             d_norm = normalize_date_str(data_pagamento)
             id_fluxo = f"{int(doc_clean):010d}"
@@ -363,6 +348,20 @@ class AuditService:
 
     def insert_soma_baixa(self, doc_id: str, payment_id: str, data_baixa: str) -> bool:
         """Executa uma única baixa para um pagamento inequivocamente identificado."""
+        doc = normalize_document_value(doc_id)
+        current = self.search_by_codigo(doc)
+        if not current:
+            return False
+        page = payment_page(self.http.get(
+            f"{self.base_url}?mod=ivv&exec=entradas_saidas_dados&ID={doc}"
+        ), doc)
+        expected = {str(payment_id)}
+        if page.payments != expected:
+            return False
+        if norm_basic(current.baixa) == "sim":
+            return norm_basic(current.status) == "pago" and not page.pending
+        if norm_basic(current.baixa) != "nao" or page.settled or page.pending != expected:
+            return False
         payload = {
             "id_pagamento_baixa": payment_id,
             "data_baixa": normalize_date_str(data_baixa),
@@ -395,13 +394,12 @@ class AuditService:
             return False
         page_url = f"{self.base_url}?mod=ivv&exec=entradas_saidas_dados&ID={doc_clean}"
         page = self.http.get(page_url)
-        if page.status_code != 200:
-            return False
-        payment_ids = self._payment_ids(page.text)
-        pending_ids = self._pending_baixa_ids(page.text)
+        controls = payment_page(page, doc_clean)
+        payment_ids = sorted(controls.payments)
+        pending_ids = sorted(controls.pending)
 
         if norm_basic(current.status) == "pago" and norm_basic(current.baixa) == "sim":
-            return len(payment_ids) <= 1 and not pending_ids
+            return len(payment_ids) == 1 and not pending_ids
 
         if len(payment_ids) > 1 or len(pending_ids) > 1:
             logger.error("DOC %s ambíguo: pagamentos=%d baixas_pendentes=%d", doc_clean, len(payment_ids), len(pending_ids))
@@ -414,8 +412,9 @@ class AuditService:
                 return False
             time.sleep(0.3)
             page = self.http.get(page_url)
-            payment_ids = self._payment_ids(page.text)
-            pending_ids = self._pending_baixa_ids(page.text)
+            controls = payment_page(page, doc_clean)
+            payment_ids = sorted(controls.payments)
+            pending_ids = sorted(controls.pending)
             refreshed = self.search_by_codigo(doc_clean)
             if refreshed is None:
                 return False
