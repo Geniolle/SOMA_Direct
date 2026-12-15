@@ -147,6 +147,8 @@ class SomaApiService:
     def _submit_app(self, endpoint: str, payload: Dict[str, str]) -> Tuple[Any, Optional[Dict[str, Any]]]:
         """POST AJAX para sys/app/*.php e interpretação da resposta JSON {status, ...}."""
         resp = self.http.post_ajax(f"{self.base_url}{endpoint}", data=payload)
+        if not 200 <= resp.status_code < 300 or getattr(resp, "history", ()):
+            return resp, None
         data: Optional[Dict[str, Any]] = None
         match = re.search(r"\{.*\}", resp.text or "", re.DOTALL)
         if match:

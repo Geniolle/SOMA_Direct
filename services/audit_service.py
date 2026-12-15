@@ -266,6 +266,8 @@ class AuditService:
 
     @staticmethod
     def _response_status(response: Any) -> Optional[int]:
+        if not 200 <= response.status_code < 300 or getattr(response, "history", ()):
+            return None
         try:
             payload = response.json()
             if isinstance(payload, dict) and "status" in payload:
@@ -329,6 +331,8 @@ class AuditService:
 
             url_post = f"{self.base_url}sys/app/pagamentos.php"
             resp = self.http.post(url_post, data=payload)
+            if not 200 <= resp.status_code < 300 or getattr(resp, "history", ()):
+                return False
             status = self._response_status(resp)
             if status == 5:
                 logger.warning("Período de %s fechado para pagamento do DOC %s.", d_norm, doc_clean)
