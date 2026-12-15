@@ -141,7 +141,7 @@ class PreventiveAudit:
         return SomaSearchResult(doc, "Entrada", "DESCRIÇÃO SOMA N001", "1,00", "10/09/2026", "PAGO", "SIM")
 
     def fetch_dados_doc(self, doc):
-        return "confirmado"
+        return "Registrado(a) em: 10/09/2026, CAIXA, DINHEIRO / PIX . Baixa realizada por TESTE"
 
 
 def candidate(code, status="PAGO", baixa="SIM"):

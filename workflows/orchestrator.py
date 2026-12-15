@@ -140,6 +140,10 @@ class DirectOrchestrator:
         record = self.audit_service.search_by_codigo(doc_id)
         if not record:
             return "Documento não localizado por código após o lançamento"
+        validation_row = replace(row, doc_soma=doc_id)
+        mismatches = self.audit_service.validate_soma_financial_fields(validation_row, record)
+        if mismatches:
+            return "; ".join(mismatches)
         if "EM ABERTO" in (record.status or "").upper() or str(record.baixa or "").strip().upper() != "SIM":
             if not self.audit_service.insert_soma_payment(
                 doc_id=doc_id,
@@ -150,7 +154,6 @@ class DirectOrchestrator:
             ):
                 return "Documento criado, mas pagamento/baixa não foi confirmado no SOMA"
             record = self.audit_service.search_by_codigo(doc_id)
-        validation_row = replace(row, doc_soma=doc_id)
         status, inconsistencies = self.audit_service.validate_soma_record(validation_row, record)
         if status != "Confirmado":
             return "; ".join(inconsistencies) or "Documento criado, mas não passou na conferência final"
@@ -240,6 +243,12 @@ class DirectOrchestrator:
                 return OperationOutcome(False, "Analisar", row.tipo.value, row.row_number, 0, error_message=message)
 
             dados_doc = self.audit_service.fetch_dados_doc(existing_doc)
+            valid, reason = validate_dados_doc(dados_doc, row.caixa, row.forma_pagamento)
+            if not valid:
+                message = reason or "Pagamento divergente no SOMA"
+                self.sheets.mark_row_validation_error(row.row_number, message)
+                return OperationOutcome(False, existing_doc, row.tipo.value, row.row_number, 0,
+                                        error_message=message)
             logger.info(f"-> Documento existente confirmado no SOMA com DOC {existing_doc}. Atualizando planilha...")
             self.sheets.mark_row_completed(
                 row_idx=row.row_number,
